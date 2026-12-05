@@ -159,6 +159,25 @@ test("requests in different scopes do not cancel each other", () => {
     }
 });
 
+test("service calls to different lamps in one scope do not cancel each other", () => {
+    const restore = installFakeXhr();
+    try {
+        const scope = createRequestScope();
+        const hall = config({ entityId: "light.hall", scope: scope });
+        const desk = config({ entityId: "light.desk", scope: scope });
+        turnOn(hall, { brightness: 10 }, () => {}, () => {});
+        const first = FakeXhr.latest();
+        turnOn(desk, { brightness: 20 }, () => {}, () => {});
+        assert.equal(first.aborted, false);
+
+        // The same lamp twice stays one command: the newer value wins.
+        turnOn(hall, { brightness: 30 }, () => {}, () => {});
+        assert.equal(first.aborted, true);
+    } finally {
+        restore();
+    }
+});
+
 test("cancelRequests targets one scope and method", () => {
     const restore = installFakeXhr();
     try {
