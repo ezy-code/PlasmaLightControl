@@ -1,6 +1,6 @@
 import type { HaConfig, HaError, HaFailureHandler, HaSuccessHandler, HttpMethod } from "./types.ts";
 
-// One request per (scope, method, path); a new one supersedes the previous one.
+// One request per (scope, method, path, entity); a new one supersedes the previous one.
 
 interface ActiveRequest {
     key: string;
@@ -28,8 +28,11 @@ function normalizedBase(url: string | undefined): string {
     return url.replace(/\/+$/, "");
 }
 
-function requestKey(scope: string | undefined, method: string, path: string): string {
-    return `${scope || ""}|${method} ${path}`;
+// A service call carries its entity in the body, so the path alone would make two
+// lamps look like one repeated command; a GET always has the entity in the path.
+function requestKey(cfg: HaConfig, method: HttpMethod, path: string): string {
+    const base = `${cfg.scope || ""}|${method} ${path}`;
+    return method === "GET" ? base : `${base}|${cfg.entityId || ""}`;
 }
 
 function requestTimeout(cfg: HaConfig, method: HttpMethod): number {
@@ -153,7 +156,7 @@ export function request(
         return;
     }
 
-    const key = requestKey(cfg.scope, method, path);
+    const key = requestKey(cfg, method, path);
     const previous = active[key];
     if (previous)
         discard(previous);
