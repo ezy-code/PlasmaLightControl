@@ -152,6 +152,121 @@ PlasmaExtras.Representation {
             }
         }
 
+        // One row per lamp of a Home Assistant light group; hidden for a single lamp.
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+            visible: mainItem.snapshot.memberItems.length >= 2
+
+            RowLayout {
+                Layout.fillWidth: true
+
+                PlasmaComponents3.Label {
+                    Layout.fillWidth: true
+                    text: i18n("Lamps")
+                }
+
+                PlasmaComponents3.ToolButton {
+                    display: QQC2.AbstractButton.IconOnly
+                    icon.name: mainItem.snapshot.membersExpanded ? "arrow-up" : "arrow-down"
+                    text: mainItem.snapshot.membersExpanded
+                        ? i18n("Hide the brightness of each lamp")
+                        : i18n("Show the brightness of each lamp")
+                    onClicked: mainItem.session.setMembersExpanded(!mainItem.snapshot.membersExpanded)
+                }
+            }
+
+            Flickable {
+                Layout.fillWidth: true
+                visible: mainItem.snapshot.membersExpanded
+                clip: true
+                contentWidth: width
+                contentHeight: memberColumn.implicitHeight
+                Layout.preferredHeight: Math.min(memberColumn.implicitHeight, Kirigami.Units.gridUnit * 10)
+                interactive: contentHeight > height
+                boundsBehavior: Flickable.StopAtBounds
+
+                ColumnLayout {
+                    id: memberColumn
+                    width: parent.width
+                    spacing: Kirigami.Units.smallSpacing
+
+                    Repeater {
+                        model: mainItem.snapshot.memberItems
+
+                        delegate: ColumnLayout {
+                            id: memberRow
+                            required property var modelData
+
+                            Layout.fillWidth: true
+                            spacing: Kirigami.Units.smallSpacing
+
+                            RowLayout {
+                                Layout.fillWidth: true
+
+                                // Active regardless of the group switch: a member has its own state.
+                                QQC2.Switch {
+                                    id: memberSwitch
+                                    Layout.fillWidth: true
+                                    enabled: memberRow.modelData.available
+                                    text: memberRow.modelData.name
+                                    onToggled: mainItem.session.setMemberOn(memberRow.modelData.entityId, checked)
+                                }
+
+                                PlasmaComponents3.Label {
+                                    text: memberRow.modelData.available
+                                        ? ControlMath.brightnessPercent(memberSlider.value) + " %"
+                                        : "—"
+                                    opacity: 0.7
+                                }
+                            }
+
+                            PlasmaComponents3.Slider {
+                                id: memberSlider
+                                Layout.fillWidth: true
+                                enabled: memberRow.modelData.available
+                                from: 0
+                                to: 255
+                                // Send only on user interaction, not on status updates.
+                                onPressedChanged: {
+                                    if (!pressed)
+                                        mainItem.session.setMemberBrightness(memberRow.modelData.entityId, value);
+                                }
+
+                                // Same wheel handling as the group brightness slider.
+                                property int wheelPending: 0
+                                MouseArea {
+                                    anchors.fill: parent
+                                    acceptedButtons: Qt.NoButton
+                                    onWheel: wheel => {
+                                        wheel.accepted = true;
+                                        const step = ControlMath.wheelStep(memberSlider.value, memberSlider.wheelPending,
+                                            wheel.angleDelta.y, 5, 0, 255);
+                                        memberSlider.wheelPending = step.pending;
+                                        if (step.value !== null)
+                                            mainItem.session.setMemberBrightness(memberRow.modelData.entityId, step.value);
+                                    }
+                                }
+                            }
+
+                            // Bindings, not direct binds: a render must not break the drag.
+                            Binding {
+                                target: memberSwitch
+                                property: "checked"
+                                value: memberRow.modelData.lightOn
+                            }
+                            Binding {
+                                target: memberSlider
+                                property: "value"
+                                value: memberRow.modelData.brightness
+                                when: !memberSlider.pressed
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         ColumnLayout {
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing

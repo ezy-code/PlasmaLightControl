@@ -9,9 +9,9 @@ import type {
 } from "../panel/session.ts";
 
 export interface RecordedRequest {
-    kind: "fetchState" | "turnOn" | "toggle";
+    kind: "fetchState" | "turnOn" | "toggle" | "turnOff";
     cfg: HaConnection;
-    attributes?: LightServiceAttrs;
+    attributes?: LightServiceAttrs | undefined;
     succeed(data?: unknown): void;
     fail(error?: HaError): void;
 }
@@ -20,6 +20,7 @@ export interface FakeHostWrites {
     localPresets: string[][];
     cachedPresetsJson: string[];
     cachedMetaJson: string[];
+    membersExpanded: boolean[];
 }
 
 /** Everything a test wants to assert on: callbacks captured instead of sent. */
@@ -41,8 +42,11 @@ export interface FakePanelHost {
     log: FakeHostLog;
     clock: number;
     syncModule: SyncModule | null;
+    /** What host.popupOpen() answers; true like a fresh popup unless a test says otherwise. */
+    popupOpen: boolean;
     latest(): PanelSnapshot;
     flushLater(): void;
+    setPopupOpen(value: boolean): void;
 }
 
 export interface FakeSyncModule extends SyncModule {
@@ -84,6 +88,7 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
         localPresets: [],
         cachedPresetsJson: "",
         cachedMetaJson: "",
+        membersExpanded: false,
         ...overrides,
     };
 
@@ -91,7 +96,7 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
         views: [],
         requests: [],
         cancels: [],
-        writes: { localPresets: [], cachedPresetsJson: [], cachedMetaJson: [] },
+        writes: { localPresets: [], cachedPresetsJson: [], cachedMetaJson: [], membersExpanded: [] },
         later: [],
         refreshTimerRestarts: 0,
         colorTimerStarts: [],
@@ -105,6 +110,7 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
         log: log,
         clock: 1_700_000_000,
         syncModule: null,
+        popupOpen: true,
         latest: (): PanelSnapshot => {
             const view = log.views[log.views.length - 1];
             if (!view)
@@ -116,7 +122,13 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
             for (const callback of queued)
                 callback();
         },
+        setPopupOpen: (value: boolean): void => {
+            fake.popupOpen = value;
+        },
     };
+
+    // The first scope keeps the plain name the oldest assertions use.
+    let scopeCount = 0;
 
     function recordError(error: HaError | undefined): HaError {
         return error || { code: "networkError" };
@@ -136,7 +148,10 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
             config.cachedMetaJson = value;
             log.writes.cachedMetaJson.push(value);
         },
-        createRequestScope: (): string => "scope-test",
+        createRequestScope: (): string => {
+            ++scopeCount;
+            return scopeCount === 1 ? "scope-test" : `scope-test-${scopeCount}`;
+        },
         fetchState: (cfg: HaConnection, onSuccess, onError): void => {
             log.requests.push({
                 kind: "fetchState",
@@ -145,7 +160,7 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
                 fail: (error?: HaError): void => onError(recordError(error)),
             });
         },
-        turnOn: (cfg: HaConnection, attributes: LightServiceAttrs, onSuccess, onError): void => {
+        turnOn: (cfg: HaConnection, attributes: LightServiceAttrs | undefined, onSuccess, onError): void => {
             log.requests.push({
                 kind: "turnOn",
                 cfg: cfg,
@@ -173,6 +188,25 @@ export function createFakeHost(overrides: Partial<PanelConfig> = {}): FakePanelH
                         onError(recordError(error));
                 },
             });
+        },
+        turnOff: (cfg: HaConnection, onSuccess, onError): void => {
+            log.requests.push({
+                kind: "turnOff",
+                cfg: cfg,
+                succeed: (): void => {
+                    if (onSuccess)
+                        onSuccess();
+                },
+                fail: (error?: HaError): void => {
+                    if (onError)
+                        onError(recordError(error));
+                },
+            });
+        },
+        popupOpen: (): boolean => fake.popupOpen,
+        setMembersExpanded: (value: boolean): void => {
+            config.membersExpanded = value;
+            log.writes.membersExpanded.push(value);
         },
         cancelRequests: (scope: string, method?: string): void => {
             log.cancels.push(method === undefined ? { scope: scope } : { scope: scope, method: method });
