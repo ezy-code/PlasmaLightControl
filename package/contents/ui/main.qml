@@ -20,7 +20,8 @@ PlasmoidItem {
         syncPresets: Plasmoid.configuration.syncFavorites === true,
         localPresets: Plasmoid.configuration.savedColors,
         cachedPresetsJson: Plasmoid.configuration.colorPresets,
-        cachedMetaJson: Plasmoid.configuration.colorPresetsMeta
+        cachedMetaJson: Plasmoid.configuration.colorPresetsMeta,
+        membersExpanded: Plasmoid.configuration.membersExpanded === true
     })
 
     // What the session cannot own: KConfig, XHR, timers, translations, render.
@@ -33,6 +34,9 @@ PlasmoidItem {
         fetchState: HaRest.fetchState,
         turnOn: HaRest.turnOn,
         toggle: HaRest.toggle,
+        turnOff: HaRest.turnOff,
+        popupOpen: () => mainItem.expanded === true,
+        setMembersExpanded: (value) => { Plasmoid.configuration.membersExpanded = value },
         cancelRequests: HaRest.cancelRequests,
         errorText: (error) => errorMessages.text(error),
         translate: (key, argument) => texts.text(key, argument),
@@ -79,6 +83,12 @@ PlasmoidItem {
     onConfigValuesChanged: {
         if (mainItem.session)
             mainItem.session.setConfig(mainItem.configValues);
+    }
+
+    // Members are polled only while the popup is open, so an open needs a first read.
+    onExpandedChanged: {
+        if (mainItem.expanded && mainItem.session && mainItem.snapshot.configured)
+            mainItem.session.refresh();
     }
 
     Component.onCompleted: mainItem.session.start()

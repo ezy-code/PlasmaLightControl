@@ -23,6 +23,10 @@
             <label>Status refresh interval in seconds</label>
             <default>15</default>
         </entry>
+        <entry name="membersExpanded" type="Bool">
+            <label>Show the brightness of each lamp of a group</label>
+            <default>false</default>
+        </entry>
         <entry name="savedColors" type="StringList">
             <label>Saved colors as hex values</label>
             <default></default>

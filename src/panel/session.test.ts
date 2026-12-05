@@ -8,7 +8,7 @@ import {
     createFakeHost,
     createFakeSyncModule,
 } from "../test-support/fake-panel-host.test-util.ts";
-import type { FakePanelHost } from "../test-support/fake-panel-host.test-util.ts";
+import type { FakePanelHost, RecordedRequest } from "../test-support/fake-panel-host.test-util.ts";
 import { createSession, initialSnapshot } from "./session.ts";
 import type { PanelSession } from "./session.ts";
 
@@ -61,6 +61,21 @@ function connectLamp(fake: FakePanelHost, session: PanelSession): void {
     fake.log.requests[before]?.succeed(lampState());
 }
 
+/** A group state payload that lists the given members. */
+function groupState(members: unknown): Record<string, unknown> {
+    return lampState({}, { entity_id: members });
+}
+
+/** Member polls are the state reads that run outside the group request scope. */
+function memberPolls(fake: FakePanelHost): RecordedRequest[] {
+    return fake.log.requests.filter((request) => request.kind === "fetchState"
+        && request.cfg.scope !== "scope-test");
+}
+
+function lastRequest(fake: FakePanelHost): RecordedRequest | undefined {
+    return fake.log.requests[fake.log.requests.length - 1];
+}
+
 /** Brings a session into "the sync component is ready and writable" state. */
 function synced(session: PanelSession, presets: unknown[]): void {
     session.handlePermissionChanged(true);
@@ -77,6 +92,8 @@ test("initialSnapshot has the full shape, so every mirrored property starts defi
     assert.equal(view.configured, false);
     assert.equal(view.lightOn, false);
     assert.deepEqual(view.presetItems, []);
+    assert.deepEqual(view.memberItems, []);
+    assert.equal(view.membersExpanded, false);
     assert.equal(view.syncState, "off");
     assert.equal(typeof view.toolTipSubText, "string");
     assert.equal(view.lightAttributes.min_color_temp_kelvin, 2000);
@@ -246,7 +263,11 @@ test("a new entity drops everything derived from the previous lamp", () => {
     session.setConfig({ ...fake.config, entityId: "light.other" });
     const view = session.snapshot();
 
-    assert.deepEqual(fake.log.cancels, [{ scope: "scope-test", method: "GET" }]);
+    // The member scope is cancelled with the group GETs, hence the second entry.
+    assert.deepEqual(fake.log.cancels, [
+        { scope: "scope-test", method: "GET" },
+        { scope: "scope-test-2", method: "GET" },
+    ]);
     assert.equal(view.brightness, 0);
     assert.equal(view.supportsColor, false);
     assert.equal(view.hue01, 0);
@@ -713,3 +734,281 @@ function sessionWithCache(fake: FakePanelHost): void {
     fake.config.cachedPresetsJson = '[{"rgb_color":[255,0,0]}]';
     fake.config.cachedMetaJson = cacheMeta(SOURCE);
 }
+
+test("a group state lists its members in group order and drops the group itself", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk", "light.lamp", "switch.fan"]));
+
+    const view = session.snapshot();
+    assert.deepEqual(view.memberItems.map((member) => member.entityId), ["light.hall", "light.desk"]);
+    // No state yet: the row is the entity id placeholder.
+    assert.deepEqual(view.memberItems.map((member) => member.name), ["light.hall", "light.desk"]);
+    assert.equal(view.memberItems[0]?.known, false);
+
+    const polls = memberPolls(fake);
+    assert.deepEqual(polls.map((poll) => poll.cfg.entityId), ["light.hall", "light.desk"]);
+    polls[0]?.succeed(lampState({ state: "on" }, { friendly_name: "Hall", brightness: 150.45 }));
+    polls[1]?.succeed(lampState({ state: "off" }, { friendly_name: "Desk", brightness: null }));
+
+    const after = session.snapshot();
+    assert.deepEqual(after.memberItems.map((member) => member.name), ["Hall", "Desk"]);
+    assert.equal(after.memberItems[0]?.brightness, 150.45);
+    assert.equal(after.memberItems[0]?.lightOn, true);
+    assert.equal(after.memberItems[1]?.lightOn, false);
+    assert.equal(after.memberItems[1]?.brightness, 0);
+    assert.equal(after.memberItems[1]?.known, true);
+});
+
+test("a single member is not polled on its own", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall"]));
+
+    assert.equal(session.snapshot().memberItems.length, 1);
+    assert.deepEqual(memberPolls(fake), []);
+});
+
+test("members are polled only while the popup is open", () => {
+    const fake = createFakeHost();
+    fake.setPopupOpen(false);
+    const session = started(fake);
+
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    assert.deepEqual(memberPolls(fake), []);
+
+    fake.setPopupOpen(true);
+    fake.log.requests.length = 0;
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+
+    const polls = memberPolls(fake);
+    assert.deepEqual(polls.map((poll) => poll.cfg.entityId), ["light.hall", "light.desk"]);
+    assert.notEqual(polls[0]?.cfg.scope, "scope-test");
+    assert.notEqual(polls[1]?.cfg.scope, "scope-test");
+});
+
+test("a failing member poll keeps the row and stays out of the status text", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    memberPolls(fake)[0]?.succeed(lampState({}, { friendly_name: "Hall" }));
+
+    fake.log.requests.length = 0;
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+
+    const polls = memberPolls(fake);
+    assert.equal(polls.length, 2);
+    polls[0]?.fail({ code: "timeout" });
+    polls[1]?.fail({ code: "noConnection" });
+
+    const view = session.snapshot();
+    assert.deepEqual(view.memberItems.map((member) => member.name), ["Hall", "light.desk"]);
+    assert.equal(view.memberItems[0]?.known, true);
+    assert.equal(view.statusText, "");
+    assert.equal(view.connected, true);
+});
+
+test("a member slider keeps the fraction and sends a rounded brightness", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    memberPolls(fake)[0]?.succeed(lampState({ state: "off" }, { brightness: 0 }));
+
+    session.setMemberBrightness("light.hall", 150.45);
+
+    const view = session.snapshot();
+    assert.equal(view.memberItems[0]?.brightness, 150.45);
+    assert.equal(view.memberItems[0]?.lightOn, true);
+    assert.equal(view.memberItems[0]?.known, true);
+
+    const command = lastRequest(fake);
+    assert.equal(command?.kind, "turnOn");
+    assert.equal(command?.cfg.entityId, "light.hall");
+    assert.equal(command?.cfg.scope, "scope-test-2");
+    assert.deepEqual(command?.attributes, { brightness: 150 });
+
+    command?.succeed();
+    assert.equal(fake.log.refreshTimerRestarts, 1);
+});
+
+test("a member switch sends an explicit turn_on and turn_off", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+
+    session.setMemberOn("light.hall", true);
+    const on = lastRequest(fake);
+    assert.equal(on?.kind, "turnOn");
+    assert.equal(on?.cfg.entityId, "light.hall");
+    // No attributes: turn on at the brightness the lamp had before.
+    assert.equal(on?.attributes, undefined);
+    assert.equal(session.snapshot().memberItems[0]?.lightOn, true);
+
+    on?.succeed();
+    assert.equal(fake.log.refreshTimerRestarts, 1);
+
+    session.setMemberOn("light.hall", false);
+    const off = lastRequest(fake);
+    assert.equal(off?.kind, "turnOff");
+    assert.equal(off?.cfg.entityId, "light.hall");
+    assert.equal(session.snapshot().memberItems[0]?.lightOn, false);
+});
+
+test("lamp commands leave the member polls alone", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+
+    session.setMemberBrightness("light.hall", 100);
+    session.setMemberOn("light.desk", false);
+    session.setBrightness(64);
+
+    assert.deepEqual(fake.log.cancels.filter((entry) => entry.scope === "scope-test-2"), []);
+    assert.deepEqual(fake.log.cancels.filter((entry) => entry.scope === "scope-test"), [
+        { scope: "scope-test", method: "GET" },
+    ]);
+
+    session.cancelPendingRequests();
+    assert.deepEqual(fake.log.cancels.map((entry) => entry.scope).slice(-2), ["scope-test", "scope-test-2"]);
+});
+
+test("expanding the member section is stored and polls at once", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    fake.log.requests.length = 0;
+
+    session.setMembersExpanded(true);
+
+    assert.deepEqual(fake.log.writes.membersExpanded, [true]);
+    assert.equal(fake.config.membersExpanded, true);
+    assert.equal(session.snapshot().membersExpanded, true);
+    assert.equal(memberPolls(fake).length, 2);
+
+    session.setMembersExpanded(true);
+    assert.deepEqual(fake.log.writes.membersExpanded, [true]);
+    assert.equal(memberPolls(fake).length, 2);
+
+    session.setMembersExpanded(false);
+    assert.deepEqual(fake.log.writes.membersExpanded, [true, false]);
+    assert.equal(session.snapshot().membersExpanded, false);
+});
+
+test("a stored section state arrives without a refetch", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    fake.log.requests.length = 0;
+
+    session.setConfig({ ...fake.config, membersExpanded: true });
+
+    assert.equal(session.snapshot().membersExpanded, true);
+    assert.deepEqual(fake.log.requests, []);
+    assert.deepEqual(fake.log.cancels, []);
+});
+
+test("the group switch turns every known member on and off", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    memberPolls(fake)[0]?.succeed(lampState({ state: "off" }, { brightness: 40 }));
+    memberPolls(fake)[1]?.succeed(lampState({ state: "on" }, { friendly_name: "Desk", brightness: 200 }));
+
+    // The group state above is "on", so the first toggling turns everything off.
+    session.toggleLight();
+    lastRequest(fake)?.succeed();
+
+    const off = session.snapshot();
+    assert.deepEqual(off.memberItems.map((member) => member.lightOn), [false, false]);
+    // The switch does not carry a brightness: each lamp keeps its own.
+    assert.deepEqual(off.memberItems.map((member) => member.brightness), [40, 200]);
+
+    session.toggleLight();
+    lastRequest(fake)?.succeed();
+
+    const on = session.snapshot();
+    assert.deepEqual(on.memberItems.map((member) => member.lightOn), [true, true]);
+    assert.deepEqual(on.memberItems.map((member) => member.brightness), [40, 200]);
+});
+
+test("the group slider gives every known member the same brightness", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    memberPolls(fake)[0]?.succeed(lampState({ state: "off" }, { brightness: 40 }));
+    memberPolls(fake)[1]?.succeed(lampState({ state: "on" }, { friendly_name: "Desk", brightness: 200 }));
+
+    session.setBrightness(120.5);
+
+    const request = lastRequest(fake);
+    assert.equal(request?.kind, "turnOn");
+    assert.equal(request?.cfg.entityId, fake.config.entityId);
+    assert.deepEqual(request?.attributes, { brightness: 121 });
+
+    // Nothing is claimed before Home Assistant answers.
+    assert.deepEqual(session.snapshot().memberItems.map((member) => member.brightness), [40, 200]);
+
+    request?.succeed();
+
+    const view = session.snapshot();
+    // Home Assistant turns the whole group on at that brightness, so every row follows.
+    assert.deepEqual(view.memberItems.map((member) => member.lightOn), [true, true]);
+    assert.deepEqual(view.memberItems.map((member) => member.brightness), [120.5, 120.5]);
+});
+
+test("a group change leaves unknown and unavailable members alone", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk", "light.kitchen"]));
+    memberPolls(fake)[0]?.succeed(lampState({ state: "off" }, { brightness: 40 }));
+    memberPolls(fake)[1]?.succeed(lampState({ state: "unavailable" }, { friendly_name: "Desk" }));
+
+    session.setBrightness(100);
+    lastRequest(fake)?.succeed();
+
+    const view = session.snapshot();
+    assert.deepEqual(view.memberItems.map((member) => member.entityId),
+        ["light.hall", "light.desk", "light.kitchen"]);
+    assert.deepEqual(view.memberItems.map((member) => member.known), [true, true, false]);
+    assert.deepEqual(view.memberItems.map((member) => member.lightOn), [true, false, false]);
+    // The unavailable lamp keeps what its own state reported, the unknown one keeps the placeholder.
+    assert.deepEqual(view.memberItems.map((member) => member.brightness), [100, 128, 0]);
+});
+
+test("a group change that moves nothing keeps the member list identity", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+
+    const before = session.snapshot().memberItems;
+    session.toggleLight();
+    lastRequest(fake)?.succeed();
+
+    // Neither lamp has a state yet, so the group has nothing to change.
+    assert.equal(session.snapshot().memberItems, before);
+});
+
+test("a new entity clears the member rows", () => {
+    const fake = createFakeHost();
+    const session = started(fake);
+    session.refresh();
+    fake.log.requests[0]?.succeed(groupState(["light.hall", "light.desk"]));
+    assert.equal(session.snapshot().memberItems.length, 2);
+
+    session.setConfig({ ...fake.config, entityId: "light.other" });
+
+    assert.deepEqual(session.snapshot().memberItems, []);
+});

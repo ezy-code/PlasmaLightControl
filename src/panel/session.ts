@@ -26,6 +26,8 @@ import {
 import type { PresetItem } from "../presets/list.ts";
 import { hexFromHs, hs01FromSpec, neutralLampState, parseLampState } from "./lampState.ts";
 import type { LampValues } from "./lampState.ts";
+import { groupChangeRows, memberIds, memberRow, sameIds, unknownMember } from "./members.ts";
+import type { MemberRow } from "./members.ts";
 import type { PanelTextKey } from "../i18n/textKeys.ts";
 
 // Same fields as HaConfig, but "unset" stays a string, so no coercion is needed.
@@ -47,6 +49,7 @@ export interface PanelConfig {
     localPresets: string[];
     cachedPresetsJson: string;
     cachedMetaJson: string;
+    membersExpanded: boolean;
 }
 
 /** States PresetSync.qml reports, plus "cached" and "off" from the session. */
@@ -80,11 +83,15 @@ export interface PanelHost {
     fetchState(cfg: HaConnection, onSuccess: (state: unknown) => void, onError: (error: HaError) => void): void;
     turnOn(
         cfg: HaConnection,
-        attributes: LightServiceAttrs,
+        attributes?: LightServiceAttrs,
         onSuccess?: () => void,
         onError?: (error: HaError) => void,
     ): void;
     toggle(cfg: HaConnection, onSuccess?: () => void, onError?: (error: HaError) => void): void;
+    turnOff(cfg: HaConnection, onSuccess?: () => void, onError?: (error: HaError) => void): void;
+    /** Whether the popup is open: members are polled only then. */
+    popupOpen(): boolean;
+    setMembersExpanded(value: boolean): void;
     cancelRequests(scope: string, method?: string): void;
     /** ErrorMessages.qml: maps an HaError or a { code, detail } object to text. */
     errorText(error: unknown): string;
@@ -150,6 +157,9 @@ export interface PanelSnapshot {
     cachedMeta: unknown;
     cachedAvailable: boolean;
 
+    memberItems: MemberRow[];
+    membersExpanded: boolean;
+
     toolTipMainText: string;
     toolTipSubText: string;
 }
@@ -171,6 +181,9 @@ export interface PanelSession {
     setColorTemp(kelvin: number): void;
     setEffect(effect: string): void;
     flashLight(): void;
+    setMemberBrightness(entityId: string, value: number): void;
+    setMemberOn(entityId: string, on: boolean): void;
+    setMembersExpanded(value: boolean): void;
     applyPreset(spec: unknown): void;
     addCurrentPreset(): void;
     removePreset(index: number): void;
@@ -234,6 +247,7 @@ function copyConfig(source: PanelConfig): PanelConfig {
         localPresets: strings(source.localPresets),
         cachedPresetsJson: text(source.cachedPresetsJson),
         cachedMetaJson: text(source.cachedMetaJson),
+        membersExpanded: source.membersExpanded === true,
     };
 }
 
@@ -247,6 +261,7 @@ function emptyConfig(): PanelConfig {
         localPresets: [],
         cachedPresetsJson: "",
         cachedMetaJson: "",
+        membersExpanded: false,
     });
 }
 
@@ -341,6 +356,8 @@ export function initialSnapshot(): PanelSnapshot {
         cachedPresets: [],
         cachedMeta: {},
         cachedAvailable: false,
+        memberItems: [],
+        membersExpanded: false,
         toolTipMainText: "",
         toolTipSubText: "",
     };
@@ -350,10 +367,14 @@ export function initialSnapshot(): PanelSnapshot {
 export function createSession(host: PanelHost): PanelSession {
     const COLOR_APPLY_DELAY_MS = 200;
     const scope = host.createRequestScope();
+    // Members get their own scope: cancelling the group GETs must not abort them.
+    const memberScope = host.createRequestScope();
 
     let started = false;
     let config = emptyConfig();
     let localPresets: string[] = [];
+    let members: MemberRow[] = [];
+    let membersExpanded = false;
 
     const lamp = neutralLamp();
     let displayName = "";
@@ -538,6 +559,9 @@ export function createSession(host: PanelHost): PanelSession {
             cachedMeta: cachedMeta,
             cachedAvailable: cacheUsable,
 
+            memberItems: members,
+            membersExpanded: membersExpanded,
+
             toolTipMainText: tips.main,
             toolTipSubText: tips.sub,
         };
@@ -588,6 +612,7 @@ export function createSession(host: PanelHost): PanelSession {
             statusText = "";
             applyState(state);
             render();
+            refreshMembers();
         }, function (error): void {
             if (requestId !== stateRequestId)
                 return;
@@ -609,6 +634,7 @@ export function createSession(host: PanelHost): PanelSession {
 
     function cancelPendingRequests(): void {
         supersedeStateRequest();
+        host.cancelRequests(memberScope, "GET");
     }
 
     function applyState(state: unknown): void {
@@ -624,17 +650,133 @@ export function createSession(host: PanelHost): PanelSession {
         applyLampValues(lamp, parsed);
         // Unavailable/unknown lamps have no state the defaults could derive from.
         lamp.lightStateKnown = parsed.available;
+        syncMembers(state);
+    }
+
+    // A changed member list resets the rows; their values arrive with the next poll.
+    function syncMembers(state: unknown): void {
+        const ids = memberIds(state, config.entityId);
+        if (sameIds(ids, members.map((member) => member.entityId)))
+            return;
+        members = ids.map((entityId) => unknownMember(entityId));
     }
 
     // After a URL/entity change the old values must not leak into defaults or the wheel.
     function resetLampState(): void {
         applyLampValues(lamp, neutralLampState());
         lamp.lightStateKnown = false;
+        members = [];
     }
 
     function reportError(error: HaError): void {
         statusText = host.errorText(error);
         render();
+    }
+
+    function memberConnection(entityId: string): HaConnection {
+        return {
+            url: config.url,
+            token: config.token,
+            entityId: entityId,
+            timeout: requestTimeout(),
+            scope: memberScope,
+        };
+    }
+
+    function memberIndex(entityId: string): number {
+        for (let i = 0; i < members.length; ++i) {
+            if (members[i]?.entityId === entityId)
+                return i;
+        }
+        return -1;
+    }
+
+    // null keeps the current value of the row.
+    function memberValue(entityId: string, brightness: number | null, lightOn: boolean | null): MemberRow | null {
+        const index = memberIndex(entityId);
+        const current = index < 0 ? undefined : members[index];
+        if (!current)
+            return null;
+
+        return {
+            entityId: current.entityId,
+            name: current.name,
+            available: current.available,
+            lightOn: lightOn === null ? current.lightOn : lightOn,
+            brightness: brightness === null ? current.brightness : brightness,
+            known: true,
+        };
+    }
+
+    // A row of a member that is no longer listed is dropped instead of re-added.
+    function replaceMember(row: MemberRow): void {
+        const index = memberIndex(row.entityId);
+        if (index < 0)
+            return;
+
+        const next = members.slice();
+        next[index] = row;
+        members = next;
+        render();
+    }
+
+    // One poll per listed member on the regular tick; only while the popup is open.
+    function refreshMembers(): void {
+        if (!configured() || members.length < 2 || !host.popupOpen())
+            return;
+
+        for (const member of members.slice()) {
+            const entityId = member.entityId;
+            host.fetchState(memberConnection(entityId), function (state): void {
+                replaceMember(memberRow(state, entityId, members[memberIndex(entityId)]));
+            }, function (): void {
+                // Silent: a failing background poll keeps the last known values.
+            });
+        }
+    }
+
+    function setMemberBrightness(entityId: string, value: number): void {
+        const row = memberValue(entityId, value, true);
+        if (row)
+            replaceMember(row);
+
+        if (!configured())
+            return;
+
+        // Dropping the slider of a lamp that is off turns it on at that brightness.
+        host.turnOn(memberConnection(entityId), { brightness: Math.round(value) }, function (): void {
+            host.restartRefreshTimer();
+        }, reportError);
+    }
+
+    function setMemberOn(entityId: string, on: boolean): void {
+        const row = memberValue(entityId, null, on);
+        if (row)
+            replaceMember(row);
+
+        if (!configured())
+            return;
+
+        const done = function (): void {
+            host.restartRefreshTimer();
+        };
+        // Explicit turn_on/turn_off: a stale row must not toggle the wrong way.
+        if (on)
+            host.turnOn(memberConnection(entityId), undefined, done, reportError);
+        else
+            host.turnOff(memberConnection(entityId), done, reportError);
+    }
+
+    function setMembersExpanded(value: boolean): void {
+        if (membersExpanded === value)
+            return;
+
+        membersExpanded = value;
+        config = { ...config, membersExpanded: value };
+        host.setMembersExpanded(value);
+        render();
+        if (value)
+            refreshMembers();
     }
 
     function toggleLight(): void {
@@ -648,6 +790,8 @@ export function createSession(host: PanelHost): PanelSession {
             // Short delay so Home Assistant has applied the new state.
             host.restartRefreshTimer();
             lamp.lightOn = !lamp.lightOn;
+            // The group is the authority: its switch moves every lamp it can move.
+            members = groupChangeRows(members, lamp.lightOn, null);
             render();
         }, reportError);
     }
@@ -699,6 +843,8 @@ export function createSession(host: PanelHost): PanelSession {
 
         host.turnOn(connection(), { brightness: Math.round(value) }, function (): void {
             lamp.lightOn = true;
+            // Home Assistant turns the whole group on at that brightness.
+            members = groupChangeRows(members, true, value);
             render();
         }, reportError);
     }
@@ -1139,6 +1285,8 @@ export function createSession(host: PanelHost): PanelSession {
         }
 
         config = nextConfig;
+        const membersFlagChanged = nextConfig.membersExpanded !== previous.membersExpanded;
+        membersExpanded = nextConfig.membersExpanded;
         const connectionChanged = nextConfig.url !== previous.url
             || nextConfig.token !== previous.token
             || nextConfig.entityId !== previous.entityId
@@ -1159,7 +1307,7 @@ export function createSession(host: PanelHost): PanelSession {
         if (sourceChanged || syncFlagChanged)
             sourceKeysChanged();
 
-        if (connectionChanged || sourceChanged || syncFlagChanged || externalColors) {
+        if (connectionChanged || sourceChanged || syncFlagChanged || externalColors || membersFlagChanged) {
             // Render before refetching: the reset lamp state must be visible at once.
             render();
             if (connectionChanged)
@@ -1195,6 +1343,9 @@ export function createSession(host: PanelHost): PanelSession {
         setColorTemp: setColorTemp,
         setEffect: setEffect,
         flashLight: flashLight,
+        setMemberBrightness: setMemberBrightness,
+        setMemberOn: setMemberOn,
+        setMembersExpanded: setMembersExpanded,
         applyPreset: applyPreset,
         addCurrentPreset: addCurrentPreset,
         removePreset: removePreset,
