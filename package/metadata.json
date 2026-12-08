@@ -15,7 +15,7 @@
         "Id": "com.github.danzicchi.plasmalightcontrol",
         "License": "GPL-3.0-or-later",
         "Name": "Plasma Light Control",
-        "Version": "1.0",
+        "Version": "1.1.0",
         "Website": "https://github.com/danzicchi/PlasmaLightControl"
     },
     "X-Plasma-API-Minimum-Version": "6.0"
